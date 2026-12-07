@@ -1,10 +1,13 @@
 import fs from "node:fs";
 import path from "node:path";
-import type { PoolClient } from "pg";
+import type { PoolClient, QueryResultRow } from "pg";
 import { env } from "../config/env";
 import {
-  BASELINE_001_TO_007_MIGRATIONS,
+  type BaselineState,
+  MIGRATION_007_AUTH_NAME,
   MIGRATION_008_NAME,
+  MIGRATION_008_WORKFLOW_NAME,
+  MIGRATION_009_REVIEWS_NAME,
   inspectUntrackedDatabaseBaseline,
 } from "./baseline";
 import { closePool, getPool } from "./pool";
@@ -19,12 +22,32 @@ export interface MigrationStatus {
   pending: string[];
 }
 
+export interface MigrationStatusReport extends MigrationStatus {
+  trackingTableExists: boolean;
+  trackingColumn: "migration_name" | "filename" | null;
+  migrationFiles: string[];
+  existingTables: string[];
+}
+
 export type CliCommand = "up" | "down" | "status" | "seed-only";
+export type MigrateCliCommand = CliCommand;
 
 export interface ParsedCliArgs {
   command: CliCommand;
   steps?: number;
 }
+
+export interface MigrateCliDeps {
+  migrate?: (direction: "up" | "down", options?: MigrateOptions) => Promise<unknown>;
+  getStatus?: () => Promise<MigrationStatusReport>;
+  closePool?: () => Promise<void>;
+  log?: (message: string) => void;
+}
+
+export type ReadOnlyQueryFn = <T extends QueryResultRow>(
+  sql: string,
+  params?: unknown[],
+) => Promise<{ rows: T[] }>;
 
 export interface MigrationSections {
   upSql: string;
@@ -43,7 +66,7 @@ export function getDefaultMigrationsDir(): string {
   return path.join(env.repoRoot, "db", "migrations");
 }
 
-function readMigrationFiles(dir: string): string[] {
+function readMigrationFiles(dir: string = getDefaultMigrationsDir()): string[] {
   return fs
     .readdirSync(dir)
     .filter((file) => file.endsWith(".sql"))
@@ -196,13 +219,6 @@ export async function ensureSchemaMigrationsTable(client: PoolClient): Promise<v
   `);
 }
 
-async function hasSchemaMigrationsTable(client: PoolClient): Promise<boolean> {
-  const res = await client.query<{ exists: boolean }>(
-    `SELECT to_regclass('public.schema_migrations') IS NOT NULL AS exists`,
-  );
-  return res.rows[0]?.exists === true;
-}
-
 async function listRecordedMigrations(client: PoolClient): Promise<string[]> {
   const res = await client.query<{ migration_name: string }>(
     `SELECT migration_name
@@ -243,16 +259,44 @@ export function validateRecordedMigrations(recorded: string[], files: string[]):
   }
 }
 
-function getExpectedBaselineNames(
-  state: "baseline_007" | "baseline_008",
+export function getExpectedBaselineNames(
+  state: Exclude<BaselineState, "empty">,
   files: string[],
 ): string[] {
-  const baselineNames =
-    state === "baseline_008"
-      ? [...BASELINE_001_TO_007_MIGRATIONS, MIGRATION_008_NAME]
-      : [...BASELINE_001_TO_007_MIGRATIONS];
-
   const fileSet = new Set(files);
+  const baselineNames: string[] = [
+    "001_identity.sql",
+    "002_reference_catalog.sql",
+    "003_skill_verification.sql",
+    "004_learning.sql",
+    "005_reusable_content.sql",
+    "006_operational_tables.sql",
+  ];
+
+  // main introduced 007_auth.sql (users.password_hash), which is a strict subset of
+  // 007_auth_columns.sql and sorts before it alphabetically. Include it when present in
+  // the migrations directory so baselined 007+ databases form a valid contiguous prefix.
+  if (fileSet.has(MIGRATION_007_AUTH_NAME)) {
+    baselineNames.push(MIGRATION_007_AUTH_NAME);
+  }
+  baselineNames.push("007_auth_columns.sql");
+
+  if (
+    state === "baseline_008" ||
+    state === "baseline_008_workflow" ||
+    state === "baseline_009"
+  ) {
+    baselineNames.push(MIGRATION_008_NAME);
+  }
+
+  if (state === "baseline_008_workflow" || state === "baseline_009") {
+    baselineNames.push(MIGRATION_008_WORKFLOW_NAME);
+  }
+
+  if (state === "baseline_009") {
+    baselineNames.push(MIGRATION_009_REVIEWS_NAME);
+  }
+
   for (const name of baselineNames) {
     if (!fileSet.has(name)) {
       throw new Error(`Expected baseline migration file "${name}" was not found in migrations dir.`);
@@ -405,41 +449,126 @@ export async function migrate(
   });
 }
 
+async function readTrackingStatus(
+  migrationFiles: string[],
+  runQuery: ReadOnlyQueryFn,
+): Promise<MigrationStatusReport> {
+  const regRes = await runQuery<{ tracking_table: string | null }>(
+    `SELECT to_regclass('public.schema_migrations')::text AS tracking_table`,
+  );
+  const trackingTableExists = Boolean(regRes.rows[0]?.tracking_table);
+
+  const tablesRes = await runQuery<{ table_name: string }>(
+    `SELECT table_name
+     FROM information_schema.tables
+     WHERE table_schema = 'public' AND table_type = 'BASE TABLE'
+     ORDER BY table_name ASC`,
+  );
+  const existingTables = tablesRes.rows.map((row) => row.table_name);
+
+  if (!trackingTableExists) {
+    return {
+      trackingTableExists: false,
+      trackingColumn: null,
+      migrationFiles,
+      applied: [],
+      pending: [...migrationFiles],
+      existingTables,
+    };
+  }
+
+  const colRes = await runQuery<{ column_name: string }>(
+    `SELECT column_name
+     FROM information_schema.columns
+     WHERE table_schema = 'public' AND table_name = 'schema_migrations'`,
+  );
+  const trackingCols = new Set(colRes.rows.map((row) => row.column_name));
+  const trackingColumn = trackingCols.has("migration_name")
+    ? "migration_name"
+    : trackingCols.has("filename")
+      ? "filename"
+      : null;
+
+  if (!trackingColumn) {
+    return {
+      trackingTableExists: true,
+      trackingColumn: null,
+      migrationFiles,
+      applied: [],
+      pending: [...migrationFiles],
+      existingTables,
+    };
+  }
+
+  const orderBy =
+    trackingColumn === "migration_name" && trackingCols.has("applied_at")
+      ? `ORDER BY applied_at ASC, migration_name ASC`
+      : trackingColumn === "migration_name"
+        ? `ORDER BY migration_name ASC`
+        : `ORDER BY filename ASC`;
+
+  const appliedRes = await runQuery<{ name: string }>(
+    trackingColumn === "migration_name"
+      ? `SELECT migration_name AS name FROM schema_migrations ${orderBy}`
+      : `SELECT filename AS name FROM schema_migrations ${orderBy}`,
+  );
+  const applied = appliedRes.rows.map((row) => row.name);
+  const appliedSet = new Set(applied);
+
+  return {
+    trackingTableExists: true,
+    trackingColumn,
+    migrationFiles,
+    applied,
+    pending: migrationFiles.filter((file) => !appliedSet.has(file)),
+    existingTables,
+  };
+}
+
 /**
  * Inspect applied and pending migrations without creating or mutating schema_migrations.
- * Verifies and reports untracked 001-007 or 001-008 databases accurately.
+ * Supports tracked databases (verifying migration_name or legacy filename columns) and
+ * read-only baseline detection for untracked 001-007 or 001-008 databases.
  */
 export async function getMigrationStatus(
   migrationsDir: string = getDefaultMigrationsDir(),
-): Promise<MigrationStatus> {
-  const files = readMigrationFiles(migrationsDir);
+  queryFn?: ReadOnlyQueryFn,
+): Promise<MigrationStatusReport> {
+  const migrationFiles = readMigrationFiles(migrationsDir);
+
+  if (queryFn) {
+    return readTrackingStatus(migrationFiles, queryFn);
+  }
+
   const client = await getPool().connect();
 
   return runWithAdvisoryLock(client, async () => {
-    const hasTable = await hasSchemaMigrationsTable(client);
-    if (hasTable) {
-      const recorded = await listRecordedMigrations(client);
-      if (recorded.length > 0) {
-        validateRecordedMigrations(recorded, files);
+    const clientQuery: ReadOnlyQueryFn = (sql, params) => client.query(sql, params);
+    const status = await readTrackingStatus(migrationFiles, clientQuery);
+
+    if (status.trackingTableExists) {
+      if (status.trackingColumn === "migration_name" && status.applied.length > 0) {
+        validateRecordedMigrations(status.applied, migrationFiles);
         return {
-          applied: recorded,
-          pending: files.slice(recorded.length),
+          ...status,
+          pending: migrationFiles.slice(status.applied.length),
         };
+      }
+      if (status.applied.length > 0 || status.trackingColumn === null) {
+        return status;
       }
     }
 
     const state = await inspectUntrackedDatabaseBaseline(client);
     if (state === "empty") {
-      return {
-        applied: [],
-        pending: [...files],
-      };
+      return status;
     }
 
-    const baselineNames = getExpectedBaselineNames(state, files);
+    const baselineNames = getExpectedBaselineNames(state, migrationFiles);
     return {
+      ...status,
       applied: baselineNames,
-      pending: files.slice(baselineNames.length),
+      pending: migrationFiles.slice(baselineNames.length),
     };
   });
 }
@@ -492,7 +621,7 @@ export function parseCliArgs(
 
     if (!VALID_CLI_COMMANDS.has(arg as CliCommand)) {
       throw new Error(
-        `Invalid migration command "${arg}". Expected one of: up, down, status, seed-only.`,
+        `Invalid migration command "${arg}" (unknown migration command). Expected one of: up, down, status, seed-only.`,
       );
     }
 
@@ -513,24 +642,89 @@ export function parseCliArgs(
   return steps !== undefined ? { command: resolvedCommand, steps } : { command: resolvedCommand };
 }
 
-async function runCli(argv: string[]): Promise<void> {
+export function parseMigrateCliArgs(argv: string[]): MigrateCliCommand {
+  if (argv.length === 0) {
+    return "up";
+  }
+
+  if (argv.length > 1) {
+    throw new Error(
+      `Unexpected arguments: "${argv.join(" ")}". Expected zero arguments or one command: up, down, status, seed-only.`,
+    );
+  }
+
+  const requested = argv[0];
+  if (!VALID_CLI_COMMANDS.has(requested as MigrateCliCommand)) {
+    throw new Error(
+      `Unknown migration command "${requested}". Expected one of: up, down, status, seed-only.`,
+    );
+  }
+
+  return requested as MigrateCliCommand;
+}
+
+export async function runMigrateCli(
+  argv: string[],
+  deps: MigrateCliDeps = {},
+): Promise<CliCommand> {
   const parsed = parseCliArgs(argv);
+  const log = deps.log ?? console.log;
 
   if (parsed.command === "seed-only") {
-    return;
+    return parsed.command;
   }
+
+  const runClosePool = deps.closePool ?? closePool;
 
   if (parsed.command === "status") {
-    const status = await getMigrationStatus();
-    console.log("[migrate] applied:", status.applied);
-    console.log("[migrate] pending:", status.pending);
-    await closePool();
-    return;
+    try {
+      const status = await (deps.getStatus ?? (() => getMigrationStatus()))();
+      if (status.trackingTableExists && status.trackingColumn) {
+        log(`[migrate] status: schema_migrations present (column: ${status.trackingColumn})`);
+        log(`[migrate] applied (${status.applied.length}): ${status.applied.join(", ") || "none"}`);
+        log(`[migrate] pending (${status.pending.length}): ${status.pending.join(", ") || "none"}`);
+      } else if (status.trackingTableExists) {
+        log(
+          `[migrate] status: schema_migrations exists without a recognized name column (read-only check; no migrations executed)`,
+        );
+        log(
+          `[migrate] existing public tables (${status.existingTables.length}): ${status.existingTables.join(", ") || "none"}`,
+        );
+        log(
+          `[migrate] migration files (${status.migrationFiles.length}): ${status.migrationFiles.join(", ")}`,
+        );
+      } else {
+        log(
+          `[migrate] status: schema_migrations table not present (read-only check; no migrations executed)`,
+        );
+        log(
+          `[migrate] existing public tables (${status.existingTables.length}): ${status.existingTables.join(", ") || "none"}`,
+        );
+        log(
+          `[migrate] applied (${status.applied.length}): ${status.applied.join(", ") || "none"}`,
+        );
+        log(
+          `[migrate] pending (${status.pending.length}): ${status.pending.join(", ") || "none"}`,
+        );
+      }
+      return parsed.command;
+    } finally {
+      await runClosePool();
+    }
   }
 
-  await migrate(parsed.command, { steps: parsed.steps });
-  await closePool();
-  console.log("[migrate] done");
+  try {
+    const runMigrate = deps.migrate ?? migrate;
+    if (parsed.steps !== undefined) {
+      await runMigrate(parsed.command, { steps: parsed.steps });
+    } else {
+      await runMigrate(parsed.command);
+    }
+    log("[migrate] done");
+    return parsed.command;
+  } finally {
+    await runClosePool();
+  }
 }
 
 export function isCliEntrypoint(
@@ -555,13 +749,8 @@ export function isCliEntrypoint(
 }
 
 if (isCliEntrypoint()) {
-  runCli(process.argv.slice(2)).catch(async (error) => {
+  runMigrateCli(process.argv.slice(2)).catch((error) => {
     console.error("[migrate] failed:", error);
-    try {
-      await closePool();
-    } catch (closeError) {
-      console.error("[migrate] pool close failed:", closeError);
-    }
     process.exitCode = 1;
   });
 }

@@ -1,22 +1,22 @@
-import type { ReactNode } from "react";
+﻿import type { ReactNode } from "react";
 import { Navigate, useLocation } from "react-router-dom";
-import { useAuth } from "../hooks/useAuth";
+import { useAuth } from "../auth/AuthContext";
 
 export function ProtectedRoute({ children }: { children: ReactNode }) {
-  const { isAuthenticated, isCheckingSession } = useAuth();
+  const { status } = useAuth();
   const location = useLocation();
 
-  if (isCheckingSession) {
+  if (status === "loading") {
     return (
-      <div role="status" aria-live="polite">
-        Checking your session...
+      <div className="state state--loading" role="status">
+        <span className="spinner" aria-hidden="true" />
+        <p>Checking your sessionâ€¦</p>
       </div>
     );
   }
-
-  if (!isAuthenticated) {
-    return <Navigate to="/login" state={{ from: location.pathname }} replace />;
+  if (status === "guest") {
+    return <Navigate to="/login" replace state={{ from: location.pathname + location.search }} />;
   }
-
   return <>{children}</>;
 }
+

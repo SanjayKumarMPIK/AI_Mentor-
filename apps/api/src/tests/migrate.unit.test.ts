@@ -2,12 +2,17 @@ import fs from "node:fs";
 import type { PoolClient } from "pg";
 import { describe, expect, it, vi } from "vitest";
 import {
+  ALL_MERGED_BASELINE_MIGRATIONS,
   BASELINE_001_TO_007_MIGRATIONS,
+  MIGRATION_007_AUTH_NAME,
   MIGRATION_008_NAME,
+  MIGRATION_008_WORKFLOW_NAME,
+  MIGRATION_009_REVIEWS_NAME,
   inspectUntrackedDatabaseBaseline,
 } from "../db/baseline";
 import {
   getDefaultMigrationsDir,
+  getExpectedBaselineNames,
   isCliEntrypoint,
   parseCliArgs,
   parseDownSql,
@@ -340,15 +345,49 @@ function makeMockClient(state: Record<string, MockTableState>): PoolClient {
 }
 
 describe("Migration runner unit tests", () => {
-  it("resolves db/migrations containing 001 through 008 without executing on import", () => {
+  it("resolves db/migrations with chronological baseline and incoming main migrations without executing on import", () => {
     const dir = getDefaultMigrationsDir();
     const files = fs
       .readdirSync(dir)
       .filter((f) => f.endsWith(".sql"))
       .sort();
 
-    expect(files.slice(0, 7)).toEqual([...BASELINE_001_TO_007_MIGRATIONS]);
-    expect(files[7]).toBe(MIGRATION_008_NAME);
+    expect(files).toEqual([...ALL_MERGED_BASELINE_MIGRATIONS]);
+    expect(BASELINE_001_TO_007_MIGRATIONS[6]).toBe("007_auth_columns.sql");
+    expect(files).toContain(MIGRATION_007_AUTH_NAME);
+    expect(files).toContain(MIGRATION_008_NAME);
+    expect(files).toContain(MIGRATION_008_WORKFLOW_NAME);
+    expect(files).toContain(MIGRATION_009_REVIEWS_NAME);
+  });
+
+  describe("getExpectedBaselineNames (historical baseline + merged main alignment)", () => {
+    const preMergeFiles = [...BASELINE_001_TO_007_MIGRATIONS, MIGRATION_008_NAME];
+    const mergedFiles = [...ALL_MERGED_BASELINE_MIGRATIONS];
+
+    it("resolves pre-merge baseline sequences when 007_auth.sql is absent", () => {
+      expect(getExpectedBaselineNames("baseline_007", preMergeFiles)).toEqual([
+        ...BASELINE_001_TO_007_MIGRATIONS,
+      ]);
+      expect(getExpectedBaselineNames("baseline_008", preMergeFiles)).toEqual(preMergeFiles);
+    });
+
+    it("includes 007_auth.sql alongside 007_auth_columns.sql and supports main workflow/reviews baselines", () => {
+      expect(getExpectedBaselineNames("baseline_007", mergedFiles)).toEqual([
+        "001_identity.sql",
+        "002_reference_catalog.sql",
+        "003_skill_verification.sql",
+        "004_learning.sql",
+        "005_reusable_content.sql",
+        "006_operational_tables.sql",
+        "007_auth.sql",
+        "007_auth_columns.sql",
+      ]);
+      expect(getExpectedBaselineNames("baseline_008", mergedFiles)).toEqual(mergedFiles.slice(0, 9));
+      expect(getExpectedBaselineNames("baseline_008_workflow", mergedFiles)).toEqual(
+        mergedFiles.slice(0, 10),
+      );
+      expect(getExpectedBaselineNames("baseline_009", mergedFiles)).toEqual(mergedFiles);
+    });
   });
 
   describe("parseCliArgs", () => {
@@ -436,6 +475,130 @@ describe("Migration runner unit tests", () => {
       await expect(inspectUntrackedDatabaseBaseline(makeMockClient(tamperedState))).rejects.toThrow(
         /missing expected CHECK constraint/i,
       );
+    });
+
+    it("detects baseline_008_workflow and baseline_009 states cleanly and rejects partial workflow/reviews schemas", async () => {
+      const workflowState = createCanonicalPost008MockState();
+      workflowState.student_profile.columns.push({
+        column_name: "target_role",
+        is_nullable: "NO",
+        udt_name: "text",
+      });
+      workflowState.quiz_results.columns.push(
+        { column_name: "quiz_mode", is_nullable: "NO", udt_name: "text" },
+        { column_name: "quiz_level", is_nullable: "YES", udt_name: "int4" },
+        { column_name: "submitted_at", is_nullable: "YES", udt_name: "timestamptz" },
+        { column_name: "path_id", is_nullable: "YES", udt_name: "uuid" },
+        { column_name: "topic", is_nullable: "YES", udt_name: "text" },
+      );
+      workflowState.quiz_results.constraints.push(
+        {
+          constraint_name: "quiz_results_path_id_fkey",
+          constraint_type: "f",
+          columns: ["path_id"],
+          ref_table: "learning_path",
+          ref_columns: ["path_id"],
+          delete_type: "c",
+          definition: "FOREIGN KEY (path_id) REFERENCES learning_path(path_id) ON DELETE CASCADE",
+        },
+        {
+          constraint_name: "quiz_results_quiz_mode_check",
+          constraint_type: "c",
+          columns: null,
+          ref_table: null,
+          ref_columns: null,
+          delete_type: null,
+          definition:
+            "CHECK ((quiz_mode = ANY (ARRAY['initial'::text, 'retest'::text, 'lesson_check'::text])))",
+        },
+        {
+          constraint_name: "quiz_results_quiz_level_check",
+          constraint_type: "c",
+          columns: null,
+          ref_table: null,
+          ref_columns: null,
+          delete_type: null,
+          definition: "CHECK (((quiz_level >= 0) AND (quiz_level <= 3)))",
+        },
+      );
+      workflowState.quiz_results.indexes.push({
+        index_name: "idx_quiz_results_mode",
+        is_unique: false,
+        columns: ["student_id", "quiz_mode", "created_at"],
+        where_predicate: null,
+      });
+
+      await expect(inspectUntrackedDatabaseBaseline(makeMockClient(workflowState))).resolves.toBe(
+        "baseline_008_workflow",
+      );
+
+      const reviewsState = structuredClone(workflowState);
+      reviewsState.reviews = {
+        columns: [
+          { column_name: "review_id", is_nullable: "NO", udt_name: "uuid" },
+          { column_name: "user_id", is_nullable: "NO", udt_name: "uuid" },
+          { column_name: "role", is_nullable: "NO", udt_name: "text" },
+          { column_name: "rating", is_nullable: "NO", udt_name: "int4" },
+          { column_name: "title", is_nullable: "NO", udt_name: "text" },
+          { column_name: "body", is_nullable: "NO", udt_name: "text" },
+          { column_name: "created_at", is_nullable: "NO", udt_name: "timestamptz" },
+        ],
+        constraints: [
+          {
+            constraint_name: "reviews_pkey",
+            constraint_type: "p",
+            columns: ["review_id"],
+            ref_table: null,
+            ref_columns: null,
+            delete_type: null,
+            definition: "PRIMARY KEY (review_id)",
+          },
+          {
+            constraint_name: "reviews_user_id_fkey",
+            constraint_type: "f",
+            columns: ["user_id"],
+            ref_table: "users",
+            ref_columns: ["user_id"],
+            delete_type: "c",
+            definition: "FOREIGN KEY (user_id) REFERENCES users(user_id) ON DELETE CASCADE",
+          },
+          {
+            constraint_name: "reviews_rating_check",
+            constraint_type: "c",
+            columns: null,
+            ref_table: null,
+            ref_columns: null,
+            delete_type: null,
+            definition: "CHECK (((rating >= 1) AND (rating <= 5)))",
+          },
+        ],
+        indexes: [
+          { index_name: "idx_reviews_created", is_unique: false, columns: ["created_at"], where_predicate: null },
+          { index_name: "idx_reviews_rating", is_unique: false, columns: ["rating"], where_predicate: null },
+        ],
+      };
+
+      await expect(inspectUntrackedDatabaseBaseline(makeMockClient(reviewsState))).resolves.toBe(
+        "baseline_009",
+      );
+
+      // Partial 008_workflow (target_role without quiz_results workflow columns).
+      const partialWorkflow = createCanonicalPost008MockState();
+      partialWorkflow.student_profile.columns.push({
+        column_name: "target_role",
+        is_nullable: "NO",
+        udt_name: "text",
+      });
+      await expect(inspectUntrackedDatabaseBaseline(makeMockClient(partialWorkflow))).rejects.toThrow(
+        /partially applied 008_workflow/i,
+      );
+
+      // reviews present without 008_workflow applied.
+      const reviewsWithoutWorkflow = createCanonicalPost008MockState();
+      reviewsWithoutWorkflow.reviews = structuredClone(reviewsState.reviews);
+      await expect(
+        inspectUntrackedDatabaseBaseline(makeMockClient(reviewsWithoutWorkflow)),
+      ).rejects.toThrow(/out of order/i);
     });
   });
 

@@ -1,6 +1,11 @@
 import type { PoolClient } from "pg";
 
-export type BaselineState = "empty" | "baseline_007" | "baseline_008";
+export type BaselineState =
+  | "empty"
+  | "baseline_007"
+  | "baseline_008"
+  | "baseline_008_workflow"
+  | "baseline_009";
 
 interface ColumnSpec {
   name: string;
@@ -33,6 +38,10 @@ interface TableSpec {
   indexes?: IndexSpec[];
 }
 
+export const MIGRATION_007_AUTH_NAME = "007_auth.sql";
+export const MIGRATION_008_WORKFLOW_NAME = "008_workflow.sql";
+export const MIGRATION_009_REVIEWS_NAME = "009_reviews.sql";
+
 export const BASELINE_001_TO_007_MIGRATIONS = [
   "001_identity.sql",
   "002_reference_catalog.sql",
@@ -44,6 +53,20 @@ export const BASELINE_001_TO_007_MIGRATIONS = [
 ] as const;
 
 export const MIGRATION_008_NAME = "008_phase1_schema_fixes.sql";
+
+export const ALL_MERGED_BASELINE_MIGRATIONS = [
+  "001_identity.sql",
+  "002_reference_catalog.sql",
+  "003_skill_verification.sql",
+  "004_learning.sql",
+  "005_reusable_content.sql",
+  "006_operational_tables.sql",
+  MIGRATION_007_AUTH_NAME,
+  "007_auth_columns.sql",
+  MIGRATION_008_NAME,
+  MIGRATION_008_WORKFLOW_NAME,
+  MIGRATION_009_REVIEWS_NAME,
+] as const;
 
 const BASELINE_SPECS: TableSpec[] = [
   {
@@ -382,6 +405,61 @@ const TOPIC_PROGRESS_008_INDEX: IndexSpec = {
   columns: ["path_id", "skill_key", "topic_order"],
 };
 
+const STUDENT_PROFILE_WORKFLOW_COLUMN: ColumnSpec = {
+  name: "target_role",
+  udtName: "text",
+  nullable: false,
+};
+
+const QUIZ_RESULTS_WORKFLOW_COLUMNS: ColumnSpec[] = [
+  { name: "quiz_mode", udtName: "text", nullable: false },
+  { name: "quiz_level", udtName: "int4", nullable: true },
+  { name: "submitted_at", udtName: "timestamptz", nullable: true },
+  { name: "path_id", udtName: "uuid", nullable: true },
+  { name: "topic", udtName: "text", nullable: true },
+];
+
+const QUIZ_RESULTS_WORKFLOW_FK: ForeignKeySpec = {
+  column: "path_id",
+  referencesTable: "learning_path",
+  referencesColumn: "path_id",
+  onDelete: "c",
+};
+
+const QUIZ_RESULTS_WORKFLOW_CHECKS = [
+  "CHECK ((quiz_mode = ANY (ARRAY['initial'::text, 'retest'::text, 'lesson_check'::text])))",
+  "CHECK (((quiz_level >= 0) AND (quiz_level <= 3)))",
+];
+
+const QUIZ_RESULTS_WORKFLOW_INDEX: IndexSpec = {
+  name: "idx_quiz_results_mode",
+  unique: false,
+  columns: ["student_id", "quiz_mode", "created_at"],
+};
+
+const REVIEWS_009_SPEC: TableSpec = {
+  migration: MIGRATION_009_REVIEWS_NAME,
+  table: "reviews",
+  columns: [
+    { name: "review_id", udtName: "uuid", nullable: false },
+    { name: "user_id", udtName: "uuid", nullable: false },
+    { name: "role", udtName: "text", nullable: false },
+    { name: "rating", udtName: "int4", nullable: false },
+    { name: "title", udtName: "text", nullable: false },
+    { name: "body", udtName: "text", nullable: false },
+    { name: "created_at", udtName: "timestamptz", nullable: false },
+  ],
+  primaryKey: ["review_id"],
+  foreignKeys: [
+    { column: "user_id", referencesTable: "users", referencesColumn: "user_id", onDelete: "c" },
+  ],
+  checkDefs: ["CHECK (((rating >= 1) AND (rating <= 5)))"],
+  indexes: [
+    { name: "idx_reviews_created", unique: false, columns: ["created_at"] },
+    { name: "idx_reviews_rating", unique: false, columns: ["rating"] },
+  ],
+};
+
 function sameColumns(a: string[], b: string[]): boolean {
   return a.length === b.length && a.every((value, index) => value === b[index]);
 }
@@ -541,20 +619,153 @@ function verifyIndexSpec(
   }
 }
 
+function verifyTableSpec(
+  spec: TableSpec,
+  cols: Map<string, ActualColumnInfo>,
+  constraints: ActualConstraintInfo[],
+  indexes: Map<string, ActualIndexInfo>,
+  issues: string[],
+  options: {
+    extraAllowedColumns?: ColumnSpec[];
+    extraAllowedFks?: ForeignKeySpec[];
+    extraAllowedCheckDefs?: string[];
+  } = {},
+): void {
+  for (const col of spec.columns) {
+    const actual = cols.get(col.name);
+    if (!actual) {
+      issues.push(`Missing column "${spec.table}.${col.name}"`);
+      continue;
+    }
+    if (actual.udtName !== col.udtName) {
+      issues.push(
+        `Column "${spec.table}.${col.name}" data type mismatch (expected ${col.udtName}, got ${actual.udtName})`,
+      );
+    }
+    if (col.nullable !== undefined && actual.nullable !== col.nullable) {
+      issues.push(
+        `Column "${spec.table}.${col.name}" nullability mismatch (expected ${col.nullable ? "NULL" : "NOT NULL"})`,
+      );
+    }
+  }
+
+  const allowedColNames = new Set(spec.columns.map((c) => c.name));
+  for (const extraCol of options.extraAllowedColumns ?? []) {
+    allowedColNames.add(extraCol.name);
+  }
+  for (const actualColName of cols.keys()) {
+    if (!allowedColNames.has(actualColName)) {
+      issues.push(`Unexpected column "${spec.table}.${actualColName}" on managed table`);
+    }
+  }
+
+  const pk = constraints.find((c) => c.constraint_type === "p");
+  if (!pk || !sameColumns(pk.columns ?? [], spec.primaryKey)) {
+    issues.push(
+      `Table "${spec.table}" missing expected primary key (${spec.primaryKey.join(", ")})`,
+    );
+  }
+
+  for (const uniqueCols of spec.uniqueSets ?? []) {
+    const hasUnique = constraints.some(
+      (c) =>
+        (c.constraint_type === "u" || c.constraint_type === "p") &&
+        sameColumns(c.columns ?? [], uniqueCols),
+    );
+    if (!hasUnique) {
+      issues.push(
+        `Table "${spec.table}" missing UNIQUE constraint on (${uniqueCols.join(", ")})`,
+      );
+    }
+  }
+
+  if (spec.table !== "topic_progress") {
+    for (const c of constraints.filter((row) => row.constraint_type === "u")) {
+      const matchesExpected = (spec.uniqueSets ?? []).some((u) =>
+        sameColumns(c.columns ?? [], u),
+      );
+      if (!matchesExpected) {
+        issues.push(
+          `Unexpected UNIQUE constraint "${c.constraint_name}" (${(c.columns ?? []).join(", ")}) on "${spec.table}"`,
+        );
+      }
+    }
+  }
+
+  for (const fk of spec.foreignKeys ?? []) {
+    const matchingFk = constraints.find(
+      (c) =>
+        c.constraint_type === "f" &&
+        sameColumns(c.columns ?? [], [fk.column]) &&
+        c.ref_table === fk.referencesTable &&
+        sameColumns(c.ref_columns ?? [], [fk.referencesColumn]),
+    );
+    if (!matchingFk) {
+      issues.push(
+        `Table "${spec.table}" missing FK (${fk.column}) -> ${fk.referencesTable}(${fk.referencesColumn})`,
+      );
+    } else if (matchingFk.delete_type !== fk.onDelete) {
+      issues.push(
+        `Table "${spec.table}" FK (${fk.column}) -> ${fk.referencesTable}(${fk.referencesColumn}) delete rule mismatch (expected ${formatDeleteAction(fk.onDelete)}, got ${formatDeleteAction(matchingFk.delete_type)})`,
+      );
+    }
+  }
+
+  const allAllowedFks = [...(spec.foreignKeys ?? []), ...(options.extraAllowedFks ?? [])];
+  for (const c of constraints.filter((row) => row.constraint_type === "f")) {
+    const matchesAllowedFk = allAllowedFks.some(
+      (fk) =>
+        sameColumns(c.columns ?? [], [fk.column]) &&
+        c.ref_table === fk.referencesTable &&
+        sameColumns(c.ref_columns ?? [], [fk.referencesColumn]),
+    );
+    if (!matchesAllowedFk) {
+      issues.push(`Unexpected foreign key "${c.constraint_name}" on "${spec.table}"`);
+    }
+  }
+
+  // Verify CHECK constraint definitions independent of pg_constraint.conkey.
+  const actualChecks = constraints
+    .filter((c) => c.constraint_type === "c")
+    .map((c) => normalizeSqlDef(c.definition));
+
+  for (const expectedCheck of spec.checkDefs ?? []) {
+    const normalizedExpected = normalizeSqlDef(expectedCheck);
+    if (!actualChecks.includes(normalizedExpected)) {
+      issues.push(`Table "${spec.table}" missing expected CHECK constraint: ${expectedCheck}`);
+    }
+  }
+
+  if (spec.table !== "topic_progress") {
+    const allowedChecks = new Set(
+      [...(spec.checkDefs ?? []), ...(options.extraAllowedCheckDefs ?? [])].map(normalizeSqlDef),
+    );
+    for (const actualCheck of actualChecks) {
+      if (!allowedChecks.has(actualCheck)) {
+        issues.push(`Unexpected CHECK constraint on "${spec.table}": ${actualCheck}`);
+      }
+    }
+  }
+
+  for (const idxSpec of spec.indexes ?? []) {
+    verifyIndexSpec(spec.table, idxSpec, indexes, issues);
+  }
+}
+
 export async function inspectUntrackedDatabaseBaseline(client: PoolClient): Promise<BaselineState> {
   const existingTables = await listPublicTables(client);
   const managedTables = BASELINE_SPECS.map((s) => s.table);
-  const managedSet = new Set(managedTables);
-  const presentManaged = managedTables.filter((t) => existingTables.has(t));
+  const knownTables = new Set([...managedTables, REVIEWS_009_SPEC.table]);
+  const presentKnown = [...knownTables].filter((t) => existingTables.has(t));
 
-  if (presentManaged.length === 0) {
+  if (presentKnown.length === 0) {
     return "empty";
   }
 
   const issues: string[] = [];
 
   for (const tableName of existingTables) {
-    if (tableName !== "schema_migrations" && !managedSet.has(tableName)) {
+    if (tableName !== "schema_migrations" && !knownTables.has(tableName)) {
       issues.push(
         `Unexpected table "${tableName}" exists in public schema; refusing unsafe automatic baseline`,
       );
@@ -571,126 +782,27 @@ export async function inspectUntrackedDatabaseBaseline(client: PoolClient): Prom
     const constraints = await getTableConstraints(client, spec.table);
     const indexes = await getTableIndexes(client, spec.table);
 
-    for (const col of spec.columns) {
-      const actual = cols.get(col.name);
-      if (!actual) {
-        issues.push(`Missing column "${spec.table}.${col.name}"`);
-        continue;
-      }
-      if (actual.udtName !== col.udtName) {
-        issues.push(
-          `Column "${spec.table}.${col.name}" data type mismatch (expected ${col.udtName}, got ${actual.udtName})`,
-        );
-      }
-      if (col.nullable !== undefined && actual.nullable !== col.nullable) {
-        issues.push(
-          `Column "${spec.table}.${col.name}" nullability mismatch (expected ${col.nullable ? "NULL" : "NOT NULL"})`,
-        );
-      }
-    }
+    verifyTableSpec(spec, cols, constraints, indexes, issues, {
+      extraAllowedColumns:
+        spec.table === "topic_progress"
+          ? TOPIC_PROGRESS_008_COLUMNS
+          : spec.table === "student_profile"
+            ? [STUDENT_PROFILE_WORKFLOW_COLUMN]
+            : spec.table === "quiz_results"
+              ? QUIZ_RESULTS_WORKFLOW_COLUMNS
+              : undefined,
+      extraAllowedFks: spec.table === "quiz_results" ? [QUIZ_RESULTS_WORKFLOW_FK] : undefined,
+      extraAllowedCheckDefs:
+        spec.table === "quiz_results" ? QUIZ_RESULTS_WORKFLOW_CHECKS : undefined,
+    });
+  }
 
-    const allowedColNames = new Set(spec.columns.map((c) => c.name));
-    if (spec.table === "topic_progress") {
-      for (const col of TOPIC_PROGRESS_008_COLUMNS) {
-        allowedColNames.add(col.name);
-      }
-    }
-    for (const actualColName of cols.keys()) {
-      if (!allowedColNames.has(actualColName)) {
-        issues.push(`Unexpected column "${spec.table}.${actualColName}" on managed table`);
-      }
-    }
-
-    const pk = constraints.find((c) => c.constraint_type === "p");
-    if (!pk || !sameColumns(pk.columns ?? [], spec.primaryKey)) {
-      issues.push(
-        `Table "${spec.table}" missing expected primary key (${spec.primaryKey.join(", ")})`,
-      );
-    }
-
-    for (const uniqueCols of spec.uniqueSets ?? []) {
-      const hasUnique = constraints.some(
-        (c) =>
-          (c.constraint_type === "u" || c.constraint_type === "p") &&
-          sameColumns(c.columns ?? [], uniqueCols),
-      );
-      if (!hasUnique) {
-        issues.push(
-          `Table "${spec.table}" missing UNIQUE constraint on (${uniqueCols.join(", ")})`,
-        );
-      }
-    }
-
-    if (spec.table !== "topic_progress") {
-      for (const c of constraints.filter((row) => row.constraint_type === "u")) {
-        const matchesExpected = (spec.uniqueSets ?? []).some((u) =>
-          sameColumns(c.columns ?? [], u),
-        );
-        if (!matchesExpected) {
-          issues.push(
-            `Unexpected UNIQUE constraint "${c.constraint_name}" (${(c.columns ?? []).join(", ")}) on "${spec.table}"`,
-          );
-        }
-      }
-    }
-
-    for (const fk of spec.foreignKeys ?? []) {
-      const matchingFk = constraints.find(
-        (c) =>
-          c.constraint_type === "f" &&
-          sameColumns(c.columns ?? [], [fk.column]) &&
-          c.ref_table === fk.referencesTable &&
-          sameColumns(c.ref_columns ?? [], [fk.referencesColumn]),
-      );
-      if (!matchingFk) {
-        issues.push(
-          `Table "${spec.table}" missing FK (${fk.column}) -> ${fk.referencesTable}(${fk.referencesColumn})`,
-        );
-      } else if (matchingFk.delete_type !== fk.onDelete) {
-        issues.push(
-          `Table "${spec.table}" FK (${fk.column}) -> ${fk.referencesTable}(${fk.referencesColumn}) delete rule mismatch (expected ${formatDeleteAction(fk.onDelete)}, got ${formatDeleteAction(matchingFk.delete_type)})`,
-        );
-      }
-    }
-
-    for (const c of constraints.filter((row) => row.constraint_type === "f")) {
-      const matchesExpectedFk = (spec.foreignKeys ?? []).some(
-        (fk) =>
-          sameColumns(c.columns ?? [], [fk.column]) &&
-          c.ref_table === fk.referencesTable &&
-          sameColumns(c.ref_columns ?? [], [fk.referencesColumn]),
-      );
-      if (!matchesExpectedFk) {
-        issues.push(
-          `Unexpected foreign key "${c.constraint_name}" on "${spec.table}"`,
-        );
-      }
-    }
-
-    // Verify CHECK constraint definitions independent of pg_constraint.conkey.
-    const actualChecks = constraints
-      .filter((c) => c.constraint_type === "c")
-      .map((c) => normalizeSqlDef(c.definition));
-
-    for (const expectedCheck of spec.checkDefs ?? []) {
-      const normalizedExpected = normalizeSqlDef(expectedCheck);
-      if (!actualChecks.includes(normalizedExpected)) {
-        issues.push(`Table "${spec.table}" missing expected CHECK constraint: ${expectedCheck}`);
-      }
-    }
-
-    if (spec.table !== "topic_progress") {
-      const allowedChecks = new Set((spec.checkDefs ?? []).map(normalizeSqlDef));
-      for (const actualCheck of actualChecks) {
-        if (!allowedChecks.has(actualCheck)) {
-          issues.push(`Unexpected CHECK constraint on "${spec.table}": ${actualCheck}`);
-        }
-      }
-    }
-
-    for (const idxSpec of spec.indexes ?? []) {
-      verifyIndexSpec(spec.table, idxSpec, indexes, issues);
-    }
+  const hasReviewsTable = existingTables.has(REVIEWS_009_SPEC.table);
+  if (hasReviewsTable) {
+    const reviewsCols = await getTableColumns(client, REVIEWS_009_SPEC.table);
+    const reviewsConstraints = await getTableConstraints(client, REVIEWS_009_SPEC.table);
+    const reviewsIndexes = await getTableIndexes(client, REVIEWS_009_SPEC.table);
+    verifyTableSpec(REVIEWS_009_SPEC, reviewsCols, reviewsConstraints, reviewsIndexes, issues);
   }
 
   if (issues.length > 0) {
@@ -699,8 +811,11 @@ export async function inspectUntrackedDatabaseBaseline(client: PoolClient): Prom
     );
   }
 
-  // Verify whether database is cleanly at 001-007 (pre-008) or cleanly includes 008.
+  // Verify 008_phase1_schema_fixes (pre-008 vs post-008).
+  const studentProfileCols = await getTableColumns(client, "student_profile");
   const quizCols = await getTableColumns(client, "quiz_results");
+  const quizConstraints = await getTableConstraints(client, "quiz_results");
+  const quizIndexes = await getTableIndexes(client, "quiz_results");
   const topicCols = await getTableColumns(client, "topic_progress");
   const topicConstraints = await getTableConstraints(client, "topic_progress");
   const topicIndexes = await getTableIndexes(client, "topic_progress");
@@ -740,10 +855,6 @@ export async function inspectUntrackedDatabaseBaseline(client: PoolClient): Prom
     topicChecks.length === 0 &&
     !hasAnyTopicOrderIndex;
 
-  if (isPre008) {
-    return "baseline_007";
-  }
-
   const isPost008 =
     scoreNullable &&
     skillKeyCol?.udtName === "text" &&
@@ -757,11 +868,70 @@ export async function inspectUntrackedDatabaseBaseline(client: PoolClient): Prom
     hasTopicOrderCheck &&
     hasValidTopicOrderIndex;
 
-  if (isPost008) {
+  // Verify 008_workflow state on student_profile + quiz_results.
+  const targetRoleCol = studentProfileCols.get("target_role");
+  const hasAnyWorkflowColumn =
+    targetRoleCol !== undefined || QUIZ_RESULTS_WORKFLOW_COLUMNS.some((c) => quizCols.has(c.name));
+  const quizChecks = quizConstraints
+    .filter((c) => c.constraint_type === "c")
+    .map((c) => normalizeSqlDef(c.definition));
+  const hasWorkflowFk = quizConstraints.some(
+    (c) =>
+      c.constraint_type === "f" &&
+      sameColumns(c.columns ?? [], [QUIZ_RESULTS_WORKFLOW_FK.column]) &&
+      c.ref_table === QUIZ_RESULTS_WORKFLOW_FK.referencesTable &&
+      sameColumns(c.ref_columns ?? [], [QUIZ_RESULTS_WORKFLOW_FK.referencesColumn]) &&
+      c.delete_type === QUIZ_RESULTS_WORKFLOW_FK.onDelete,
+  );
+  const workflowIndexIssues: string[] = [];
+  verifyIndexSpec("quiz_results", QUIZ_RESULTS_WORKFLOW_INDEX, quizIndexes, workflowIndexIssues);
+
+  const hasNoWorkflow =
+    !hasAnyWorkflowColumn &&
+    !hasWorkflowFk &&
+    !quizIndexes.has(QUIZ_RESULTS_WORKFLOW_INDEX.name) &&
+    QUIZ_RESULTS_WORKFLOW_CHECKS.every((chk) => !quizChecks.includes(normalizeSqlDef(chk)));
+
+  const hasFullWorkflow =
+    targetRoleCol?.udtName === STUDENT_PROFILE_WORKFLOW_COLUMN.udtName &&
+    targetRoleCol.nullable === false &&
+    QUIZ_RESULTS_WORKFLOW_COLUMNS.every((expected) => {
+      const actual = quizCols.get(expected.name);
+      return actual?.udtName === expected.udtName && actual.nullable === expected.nullable;
+    }) &&
+    hasWorkflowFk &&
+    QUIZ_RESULTS_WORKFLOW_CHECKS.every((chk) => quizChecks.includes(normalizeSqlDef(chk))) &&
+    workflowIndexIssues.length === 0;
+
+  if (isPre008 && hasNoWorkflow && !hasReviewsTable) {
+    return "baseline_007";
+  }
+
+  if (isPost008 && hasNoWorkflow && !hasReviewsTable) {
     return "baseline_008";
   }
 
+  if (isPost008 && hasFullWorkflow && !hasReviewsTable) {
+    return "baseline_008_workflow";
+  }
+
+  if (isPost008 && hasFullWorkflow && hasReviewsTable) {
+    return "baseline_009";
+  }
+
+  if (!isPre008 && !isPost008) {
+    throw new Error(
+      "Database has a partially applied 008 schema state (quiz_results / topic_progress do not consistently match pre-008 or post-008); refusing to baseline automatically.",
+    );
+  }
+
+  if (!hasNoWorkflow && !hasFullWorkflow) {
+    throw new Error(
+      "Database has a partially applied 008_workflow schema state; refusing to baseline automatically.",
+    );
+  }
+
   throw new Error(
-    "Database has a partially applied 008 schema state (quiz_results / topic_progress do not consistently match pre-008 or post-008); refusing to baseline automatically.",
+    "Database schema mixes migration versions out of order (008_workflow / 009_reviews require 008_phase1_schema_fixes); refusing to baseline automatically.",
   );
 }
